@@ -1,0 +1,419 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : STM32F411 + ESP-01 웹서버 + DHT22 + BME280
+  *                   USB OTG CDC를 통한 printf() 디버깅
+  * @author         : USB CDC 버전
+  * @date           : 2025-09-30
+  * 
+  * 하드웨어 연결:
+  * - I2C3: SDA (PB8), SCL (PA8) → BME280
+  * - DHT22: Data Pin (PC13)
+  * - ESP-01: TX→PA10(RX), RX→PA9(TX), VCC→3.3V, CH_PD→3.3V
+  * - USB OTG: PA11(DM), PA12(DP) → 디버깅용 (printf)
+  * - Clock: 96MHz
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include "usb_device.h"
+#include "usbd_cdc_if.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+/* Private variables ---------------------------------------------------------*/
+I2C_HandleTypeDef hi2c3;
+UART_HandleTypeDef huart1;  // ESP-01용
+TIM_HandleTypeDef htim2;
+
+/* USER CODE BEGIN PV */
+// ============ BME280 정의 ============
+#define BME280_ADDR (0x76 << 1)
+#define BME280_REG_ID          0xD0
+#define BME280_REG_CTRL_HUM    0xF2
+#define BME280_REG_CTRL_MEAS   0xF4
+#define BME280_REG_CONFIG      0xF5
+#define BME280_REG_PRESS_MSB   0xF7
+#define BME280_REG_HUM_MSB     0xFD
+#define SEALEVELPRESSURE_HPA   1013.25f
+
+// ============ 센서 데이터 변수 ============
+float DHT22_Temperature = 0.0f;
+float DHT22_Humidity = 0.0f;
+float BME280_Temperature = 0.0f;
+float BME280_Pressure = 0.0f;
+float BME280_Humidity = 0.0f;
+float BME280_Altitude = 0.0f;
+
+// ============ ESP-01 설정 ============
+#define WIFI_SSID "YOUR_WIFI_SSID"        // ⚠️ 여기를 수정하세요!
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD" // ⚠️ 여기를 수정하세요!
+
+char esp_buffer[1024];
+uint16_t esp_idx = 0;
+uint8_t esp_ready = 0;
+
+// ============ USB CDC 디버깅 ============
+extern USBD_HandleTypeDef hUsbDeviceFS;
+char usb_tx_buffer[256];
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_I2C3_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_TIM2_Init(void);
+
+/* USER CODE BEGIN PFP */
+// DHT22 함수
+void delay_us(uint16_t us);
+uint8_t DHT22_Read(float *temperature, float *humidity);
+
+// BME280 함수
+uint8_t BME280_Init(void);
+void BME280_Read_Data(void);
+
+// ESP-01 함수
+void ESP01_Init(void);
+void ESP01_SendCommand(const char* cmd, uint16_t timeout);
+void ESP01_ProcessData(void);
+void ESP01_SendHTML(uint8_t conn_id);
+
+// USB CDC printf
+void USB_Printf(const char* format, ...);
+/* USER CODE END PFP */
+
+/**
+  * @brief  메인 프로그램
+  */
+int main(void)
+{
+  HAL_Init();
+  SystemClock_Config();
+
+  /* 주변장치 초기화 */
+  MX_GPIO_Init();
+  MX_USB_DEVICE_Init();  // USB CDC 초기화
+  MX_I2C3_Init();
+  MX_USART1_UART_Init();
+  MX_TIM2_Init();
+
+  /* USER CODE BEGIN 2 */
+  HAL_TIM_Base_Start(&htim2);
+  
+  // USB CDC 연결 대기 (약 2초)
+  HAL_Delay(2000);
+  
+  USB_Printf("\r\n");
+  USB_Printf("========================================\r\n");
+  USB_Printf("  STM32F411 + ESP-01 웹서버 시작\r\n");
+  USB_Printf("  USB CDC 디버깅 모드\r\n");
+  USB_Printf("========================================\r\n");
+  USB_Printf("I2C3: SDA-PB8, SCL-PA8 (BME280)\r\n");
+  USB_Printf("DHT22: PC13\r\n");
+  USB_Printf("ESP-01: PA9(TX), PA10(RX)\r\n");
+  USB_Printf("USB: PA11(DM), PA12(DP)\r\n");
+  USB_Printf("Clock: 96MHz\r\n");
+  USB_Printf("========================================\r\n\r\n");
+
+  // BME280 초기화
+  if (BME280_Init() == HAL_OK) {
+    USB_Printf("✓ BME280 센서 초기화 성공!\r\n");
+  } else {
+    USB_Printf("✗ BME280 센서 초기화 실패! I2C 연결 확인\r\n");
+  }
+
+  HAL_Delay(1000);
+
+  // ESP-01 웹서버 시작
+  ESP01_Init();
+  
+  USB_Printf("\r\n>>> 웹서버 준비 완료! 브라우저에서 접속하세요 <<<\r\n\r\n");
+  
+  uint32_t last_sensor_update = 0;
+  /* USER CODE END 2 */
+
+  /* 무한 루프 */
+  while (1)
+  {
+    /* USER CODE BEGIN 3 */
+    
+    // ESP-01 데이터 처리 (웹 요청 확인)
+    ESP01_ProcessData();
+    
+    // 5초마다 센서 데이터 업데이트 (USB CDC 출력)
+    if (HAL_GetTick() - last_sensor_update > 5000) {
+      last_sensor_update = HAL_GetTick();
+      
+      USB_Printf("\r\n========== 센서 측정 ==========\r\n");
+      
+      // DHT22 읽기
+      if (DHT22_Read(&DHT22_Temperature, &DHT22_Humidity) == HAL_OK) {
+        USB_Printf("[DHT22] 온도: %.1f°C, 습도: %.1f%%\r\n", 
+               DHT22_Temperature, DHT22_Humidity);
+      } else {
+        USB_Printf("[DHT22] 읽기 실패\r\n");
+      }
+      
+      // BME280 읽기
+      BME280_Read_Data();
+      USB_Printf("[BME280] 온도: %.2f°C, 기압: %.2fhPa, 습도: %.2f%%, 고도: %.2fm\r\n",
+             BME280_Temperature, BME280_Pressure, BME280_Humidity, BME280_Altitude);
+      USB_Printf("==============================\r\n");
+    }
+    
+    HAL_Delay(10);
+    /* USER CODE END 3 */
+  }
+}
+
+/* USER CODE BEGIN 4 */
+
+/* ==================== USB CDC Printf ==================== */
+
+void USB_Printf(const char* format, ...)
+{
+  va_list args;
+  va_start(args, format);
+  vsnprintf(usb_tx_buffer, sizeof(usb_tx_buffer), format, args);
+  va_end(args);
+  
+  CDC_Transmit_FS((uint8_t*)usb_tx_buffer, strlen(usb_tx_buffer));
+  HAL_Delay(1);  // USB 전송 안정화
+}
+
+/* ==================== DHT22 함수 ==================== */
+
+void delay_us(uint16_t us)
+{
+  __HAL_TIM_SET_COUNTER(&htim2, 0);
+  while (__HAL_TIM_GET_COUNTER(&htim2) < us);
+}
+
+void DHT22_Start(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+  HAL_Delay(2);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+  delay_us(30);
+  
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+}
+
+uint8_t DHT22_Check_Response(void)
+{
+  uint8_t response = 0;
+  delay_us(40);
+  if (!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)) {
+    delay_us(80);
+    if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)) response = 1;
+  }
+  while (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13));
+  return response;
+}
+
+uint8_t DHT22_Read_Byte(void)
+{
+  uint8_t data = 0;
+  for (int i = 0; i < 8; i++) {
+    while (!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13));
+    delay_us(40);
+    if (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)) data |= (1 << (7 - i));
+    while (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13));
+  }
+  return data;
+}
+
+uint8_t DHT22_Read(float *temperature, float *humidity)
+{
+  uint8_t data[5] = {0};
+  DHT22_Start();
+  if (!DHT22_Check_Response()) return HAL_ERROR;
+  
+  for (int i = 0; i < 5; i++) data[i] = DHT22_Read_Byte();
+  if (data[4] != ((data[0] + data[1] + data[2] + data[3]) & 0xFF)) return HAL_ERROR;
+  
+  *humidity = ((data[0] << 8) | data[1]) / 10.0f;
+  uint16_t temp_raw = (data[2] << 8) | data[3];
+  *temperature = (temp_raw & 0x8000) ? -(temp_raw & 0x7FFF) / 10.0f : temp_raw / 10.0f;
+  
+  return HAL_OK;
+}
+
+/* ==================== BME280 함수 ==================== */
+
+uint8_t BME280_Init(void)
+{
+  uint8_t chip_id, ctrl_hum = 0x01, ctrl_meas = 0x27, config = 0xA0;
+  
+  if (HAL_I2C_Mem_Read(&hi2c3, BME280_ADDR, BME280_REG_ID, 1, &chip_id, 1, 1000) != HAL_OK)
+    return HAL_ERROR;
+  if (chip_id != 0x60) return HAL_ERROR;
+  
+  HAL_I2C_Mem_Write(&hi2c3, BME280_ADDR, BME280_REG_CTRL_HUM, 1, &ctrl_hum, 1, 1000);
+  HAL_I2C_Mem_Write(&hi2c3, BME280_ADDR, BME280_REG_CONFIG, 1, &config, 1, 1000);
+  HAL_I2C_Mem_Write(&hi2c3, BME280_ADDR, BME280_REG_CTRL_MEAS, 1, &ctrl_meas, 1, 1000);
+  
+  HAL_Delay(100);
+  return HAL_OK;
+}
+
+void BME280_Read_Data(void)
+{
+  uint8_t data[8];
+  int32_t adc_T, adc_P, adc_H;
+  
+  HAL_I2C_Mem_Read(&hi2c3, BME280_ADDR, BME280_REG_PRESS_MSB, 1, data, 8, 1000);
+  
+  adc_P = (data[0] << 12) | (data[1] << 4) | (data[2] >> 4);
+  adc_T = (data[3] << 12) | (data[4] << 4) | (data[5] >> 4);
+  adc_H = (data[6] << 8) | data[7];
+  
+  BME280_Temperature = (float)adc_T / 5120.0f - 50.0f;
+  BME280_Pressure = (float)adc_P / 256.0f / 100.0f;
+  BME280_Humidity = (float)adc_H / 1024.0f;
+  BME280_Altitude = 44330.0f * (1.0f - powf(BME280_Pressure / SEALEVELPRESSURE_HPA, 0.1903f));
+}
+
+/* ==================== ESP-01 함수 ==================== */
+
+void ESP01_SendCommand(const char* cmd, uint16_t timeout)
+{
+  char command[128];
+  snprintf(command, sizeof(command), "%s\r\n", cmd);
+  HAL_UART_Transmit(&huart1, (uint8_t*)command, strlen(command), 1000);
+  HAL_Delay(timeout);
+}
+
+void ESP01_Init(void)
+{
+  USB_Printf("\r\n=== ESP-01 초기화 ===\r\n");
+  
+  HAL_Delay(1000);
+  ESP01_SendCommand("AT", 500);
+  ESP01_SendCommand("ATE0", 500);
+  ESP01_SendCommand("AT+CWMODE=1", 1000);
+  
+  char wifi_cmd[128];
+  snprintf(wifi_cmd, sizeof(wifi_cmd), "AT+CWJAP=\"%s\",\"%s\"", WIFI_SSID, WIFI_PASSWORD);
+  USB_Printf("Wi-Fi 연결 중... (최대 15초 소요)\r\n");
+  ESP01_SendCommand(wifi_cmd, 15000);
+  
+  ESP01_SendCommand("AT+CIFSR", 2000);
+  ESP01_SendCommand("AT+CIPMUX=1", 1000);
+  ESP01_SendCommand("AT+CIPSERVER=1,80", 1000);
+  
+  USB_Printf("=== ESP-01 준비 완료 ===\r\n");
+  esp_ready = 1;
+}
+
+void ESP01_SendHTML(uint8_t conn_id)
+{
+  char html[2048];
+  char cmd[32];
+  
+  // 센서 데이터 갱신
+  DHT22_Read(&DHT22_Temperature, &DHT22_Humidity);
+  BME280_Read_Data();
+  
+  // HTML 생성
+  snprintf(html, sizeof(html),
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/html; charset=UTF-8\r\n"
+    "Connection: close\r\n\r\n"
+    "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>STM32F411 센서</title>"
+    "<style>"
+    "body{font-family:Arial;text-align:center;background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;padding:20px;margin:0;}"
+    "h1{font-size:2.5em;text-shadow:2px 2px 4px rgba(0,0,0,0.3);margin-bottom:30px;}"
+    ".card{background:#fff;color:#000;border-radius:15px;box-shadow:0 10px 30px rgba(0,0,0,0.3);padding:20px;margin:20px auto;max-width:600px;}"
+    ".title{background:#0043af;color:#fff;padding:15px;border-radius:10px;font-size:1.3em;margin:-20px -20px 15px -20px;}"
+    "table{width:100%%;border-collapse:collapse;margin-top:10px;}"
+    "td{padding:12px;border-bottom:1px solid #ddd;}"
+    "td:first-child{font-weight:bold;text-align:left;}"
+    "td:last-child{color:#667eea;font-weight:bold;text-align:right;}"
+    ".refresh{background:linear-gradient(135deg,#f093fb,#f5576c);color:#fff;border:none;padding:12px 30px;font-size:1.1em;border-radius:25px;cursor:pointer;margin-top:20px;}"
+    "</style>"
+    "<script>setTimeout(function(){location.reload();},5000);</script>"
+    "</head><body>"
+    "<h1>🌡️ STM32F411 센서 모니터</h1>"
+    "<div class='card'><div class='title'>🌤️ DHT22</div><table>"
+    "<tr><td>온도</td><td>%.1f °C</td></tr>"
+    "<tr><td>습도</td><td>%.1f %%</td></tr></table></div>"
+    "<div class='card'><div class='title'>🌍 BME280</div><table>"
+    "<tr><td>온도</td><td>%.2f °C</td></tr>"
+    "<tr><td>기압</td><td>%.2f hPa</td></tr>"
+    "<tr><td>습도</td><td>%.2f %%</td></tr>"
+    "<tr><td>고도</td><td>%.2f m</td></tr></table></div>"
+    "<button class='refresh' onclick='location.reload()'>🔄 새로고침</button>"
+    "<p style='margin-top:20px;font-size:0.9em;'>자동 새로고침: 5초</p>"
+    "</body></html>",
+    DHT22_Temperature, DHT22_Humidity,
+    BME280_Temperature, BME280_Pressure, BME280_Humidity, BME280_Altitude
+  );
+  
+  uint16_t len = strlen(html);
+  snprintf(cmd, sizeof(cmd), "AT+CIPSEND=%d,%d\r\n", conn_id, len);
+  HAL_UART_Transmit(&huart1, (uint8_t*)cmd, strlen(cmd), 1000);
+  HAL_Delay(50);
+  
+  HAL_UART_Transmit(&huart1, (uint8_t*)html, len, 2000);
+  HAL_Delay(200);
+  
+  snprintf(cmd, sizeof(cmd), "AT+CIPCLOSE=%d\r\n", conn_id);
+  HAL_UART_Transmit(&huart1, (uint8_t*)cmd, strlen(cmd), 1000);
+  
+  USB_Printf("✓ 웹페이지 전송 완료 (연결 ID: %d)\r\n", conn_id);
+}
+
+void ESP01_ProcessData(void)
+{
+  uint8_t byte;
+  if (HAL_UART_Receive(&huart1, &byte, 1, 1) == HAL_OK) {
+    if (esp_idx < sizeof(esp_buffer) - 1) {
+      esp_buffer[esp_idx++] = byte;
+      
+      if (byte == '\n') {
+        esp_buffer[esp_idx] = '\0';
+        
+        // +IPD 패턴 감지 (클라이언트 요청)
+        if (strstr(esp_buffer, "+IPD") != NULL) {
+          char *ptr = strchr(esp_buffer, ',');
+          if (ptr != NULL) {
+            uint8_t conn_id = *(ptr + 1) - '0';
+            USB_Printf("\r\n>>> 웹 요청 수신! (ID: %d)\r\n", conn_id);
+            ESP01_SendHTML(conn_id);
+          }
+        }
+        
+        // IP 주소 출력
+        if (strstr(esp_buffer, "STAIP") != NULL) {
+          USB_Printf("📡 %s", esp_buffer);
+        }
+        
+        esp_idx = 0;
+        memset(esp_buffer, 0, sizeof(esp_buffer));
+      }
+    } else {
+      esp_idx = 0;
+    }
+  }
+}
+
+/* USER CODE END 4 */
